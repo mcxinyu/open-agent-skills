@@ -16,6 +16,7 @@ import base64
 import json
 import mimetypes
 import os
+import socket
 import sys
 import time
 import urllib.error
@@ -49,34 +50,76 @@ def _read_service_json(path: Path) -> dict[str, Any] | None:
     return data
 
 
-def discover_service() -> tuple[str, str]:
-    """Return (base_url, password)."""
-    url = os.environ.get("OPENCODE_SERVICE_URL")
-    password = os.environ.get("OPENCODE_SERVICE_PASSWORD")
+def discover_services() -> list[tuple[str, str]]:
+    """Collect every candidate (base_url, password) pair, in priority order.
 
-    if not url or not password:
-        candidates = [
-            _xdg_config_home() / "opencode" / "service.json",
-            _xdg_state_home() / "opencode" / "service.json",
-        ]
-        for path in candidates:
-            data = _read_service_json(path)
-            if not data:
-                continue
-            discovered_url = data.get("url")
-            discovered_password = data.get("password")
-            if isinstance(discovered_url, str) and isinstance(discovered_password, str):
-                url = url or discovered_url.rstrip("/")
-                password = password or discovered_password
-                break
+    Pairs can be mixed across sources: a service.json may provide only the url
+    while another provides only the password (e.g. during/after a restart).
+    """
+    env_url = os.environ.get("OPENCODE_SERVICE_URL")
+    env_password = os.environ.get("OPENCODE_SERVICE_PASSWORD")
 
-    if not url or not password:
+    urls: list[str] = []
+    passwords: list[str] = []
+
+    if env_url:
+        urls.append(env_url.rstrip("/"))
+    if env_password:
+        passwords.append(env_password)
+
+    for path in (
+        _xdg_config_home() / "opencode" / "service.json",
+        _xdg_state_home() / "opencode" / "service.json",
+    ):
+        data = _read_service_json(path)
+        if not data:
+            continue
+        value = data.get("url")
+        if isinstance(value, str) and value.strip():
+            candidate = value.rstrip("/")
+            if candidate not in urls:
+                urls.append(candidate)
+        value = data.get("password")
+        if isinstance(value, str) and value:
+            if value not in passwords:
+                passwords.append(value)
+
+    if not urls or not passwords:
         raise RuntimeError(
             "Cannot discover OpenCode service. Set OPENCODE_SERVICE_URL and "
             "OPENCODE_SERVICE_PASSWORD, or ensure service.json exists in the "
             "XDG config/state directory."
         )
-    return url.rstrip("/"), password
+
+    return [(url, password) for url in urls for password in passwords]
+
+
+# Cached working pair, so we don't re-probe every candidate on every request.
+_working_service: tuple[str, str] | None = None
+
+
+def discover_service() -> tuple[str, str]:
+    """Return (base_url, password), probing candidates until one responds."""
+    global _working_service
+    if _working_service:
+        return _working_service
+
+    candidates = discover_services()
+    last_error: Exception | None = None
+    for base, password in candidates:
+        try:
+            _api_request_raw("GET", "/api/info", base=base, password=password, timeout=2)
+        except Exception as exc:  # try next candidate
+            last_error = exc
+            continue
+        _working_service = (base, password)
+        return _working_service
+
+    detail = f" Last error: {last_error}" if last_error else ""
+    raise RuntimeError(
+        "No reachable OpenCode service among discovered candidates."
+        + detail
+    )
 
 
 def require_session_id(explicit: str | None) -> str:
@@ -97,14 +140,15 @@ class ApiError(RuntimeError):
         self.body = body
 
 
-def api_request(
+def _api_request_raw(
     method: str,
     path: str,
     payload: dict[str, Any] | None = None,
     *,
-    raw: bool = False,
-) -> Any:
-    base, password = discover_service()
+    base: str,
+    password: str,
+    timeout: float = 30,
+) -> bytes:
     url = base + path
     token = base64.b64encode(f"opencode:{password}".encode("utf-8")).decode("ascii")
     headers = {
@@ -118,13 +162,26 @@ def api_request(
 
     request = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            data = response.read()
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.read()
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
         raise ApiError(exc.code, detail.strip()[:500], detail) from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Cannot reach OpenCode service at {base}: {exc}") from exc
+    except socket.timeout as exc:
+        raise RuntimeError(f"Timed out reaching OpenCode service at {base}: {exc}") from exc
+
+
+def api_request(
+    method: str,
+    path: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    raw: bool = False,
+) -> Any:
+    base, password = discover_service()
+    data = _api_request_raw(method, path, payload, base=base, password=password)
 
     if raw or not data:
         return data

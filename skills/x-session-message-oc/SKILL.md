@@ -28,6 +28,8 @@ description: >-
 2. `$XDG_CONFIG_HOME/opencode/service.json`（未设置 `XDG_CONFIG_HOME` 时为 `~/.config/opencode/service.json`）。
 3. `$XDG_STATE_HOME/opencode/service.json`（未设置 `XDG_STATE_HOME` 时为 `~/.local/state/opencode/service.json`，Windows 上由 Python 展开为用户目录）。
 
+发现逻辑会把上述来源里的所有 URL 和密码两两组合，先用 `/api/info` 探活（短超时），自动跳过重启期间指向旧进程或凭据不匹配的组合，并缓存成功的连接，避免每次请求都重试。因此当前会话所用的 `service.json` 即使只有密码或只有 URL，也能和其他来源互补。
+
 调用时使用当前 skill 目录作为工作目录：
 
 ```bash

@@ -52,4 +52,6 @@ python scripts/ocmsg.py watch --session ses_TARGET_SESSION_ID --since-id msg_LAS
 4. `$XDG_STATE_HOME/opencode/service.json`
 5. `~/.local/state/opencode/service.json`
 
+发现逻辑会收集所有 URL + 密码组合，用 `/api/info` 短超时探活后选用可用的一组，自动跳过重启期间失效的旧条目。
+
 不要在 skill、README、消息正文或脚本中写死机器特定路径、端口、用户名、session id 或密码。
