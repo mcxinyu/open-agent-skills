@@ -1,3 +1,8 @@
 __pycache__/
 *.pyc
 *.gitpanel
+
+# skill 本地凭据与个人状态，切勿提交
+.cookie.txt
+.token.txt
+.default.json

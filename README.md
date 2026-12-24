@@ -9,6 +9,7 @@
 | Skill | 描述 | 适用工具 |
 | --- | --- | --- |
 | [`x-session-message-oc`](skills/x-session-message-oc/README.md) | 跨会话发送消息、通知、任务、回复，并自动附带当前会话 id（[README.md](skills/x-session-message-oc/README.md)）。 | OpenCode |
+| [`bugly`](skills/bugly/README.md) | 查询腾讯 Bugly 崩溃/ANR 数据、任意时间段高级搜索、崩溃堆栈，以及改问题处理状态（[README.md](skills/bugly/README.md)）。 | 任意（Python 3） |
 
 ## 安装使用
 
