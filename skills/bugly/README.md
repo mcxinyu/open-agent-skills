@@ -30,24 +30,32 @@ python bugly.py use --product my-app-android      # 设默认产品，之后可�
 python bugly.py summary                        # 今日概览
 python bugly.py hourly --hours 24
 python bugly.py issues --limit 20 --status 0   # 最近 7 天，按状态过滤
-python bugly.py search --from 2026-06-01 --to 2026-12-24   # 任意跨度
-python bugly.py crash --issue 1000002          # 最近一次崩溃 + 堆栈
-python bugly.py notes --issue 1000002          # 处理备注
+python bugly.py search --active-days 7         # 最近 7 天有上报的问题（含老问题）
+python bugly.py search --from 2026-06-01 --to 2026-12-24   # 按问题首次创建日期过滤
+python bugly.py crash --issue 1000002          # 最近一次崩溃 + 堆栈（自动找实例 hash）
+python bugly.py notes --issue 1000002          # 处理备注（自动 URL 解码）
 
-# 写（默认只预演，加 --yes 才提交）
+# 写（默认只预演，加 --yes 才提交；X-token 自动从页面 meta 获取）
 python bugly.py set-status --issue 1000001 --status 2 --note "已定位，修复中" --yes
 ```
 
 输出格式：默认表格，`-f json` / `-f csv`，`-f` 放在子命令之后也生效。
 
+## 状态流转约定（给 agent）
+
+- **开始处理某个崩溃问题**时，先调 `set-status --status 2` 改为「处理中」并写备注，避免多会话重复修。
+- **处理完成**（代码修复并编译验证）后，调 `set-status --status 1` 改为「已处理」并附修复说明 / 提交 hash。
+- 写接口遇到超时或 `501004` 不要并发狂刷，先查 `issue` 确认状态是否已落库；若服务端持续超时，在结果里如实告知用户哪些状态没改成功。
+
 ## 凭据
 
-接口靠 Cookie + `X-token` 鉴权，都需要从浏览器里取（**没有**免登录的公开入口）：
+接口靠 Cookie + `X-token` 鉴权（**没有**免登录的公开入口）：
 
 1. 登录 <https://bugly.qq.com/v2/workbench/apps>
 2. F12 → Network → 任意 XHR → 右键 **Copy as cURL**
 3. 取 `-H 'Cookie: ...'` 的**完整**内容（必须含 HttpOnly 的 `bugly-session`，缺了会 502）
-4. `X-token` 在高级搜索页点一次查询后，从 `/v2/search` 请求头里取
+
+`X-token` **不需要手动取**：CLI 会自动从已登录页面的 `<meta name="token">` 里提取并缓存到 `.token.txt`，失效也会自动刷新。
 
 三种传法，优先级从高到低：
 

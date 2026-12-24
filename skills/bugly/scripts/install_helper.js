@@ -8,15 +8,23 @@ if (!window.__bl) {
     .map((k) => encodeURIComponent(k) + '=' + encodeURIComponent(o[k]))
     .join('&');
 
-  const request = async (path, params, headers) => {
+  // 页面 <meta name="token"> 直接内嵌了当前会话的 X-token，无需钩 XHR 即可读取
+  const getMetaToken = () => {
+    const el = document.querySelector('meta[name="token"]');
+    return el ? (el.getAttribute('content') || '') : '';
+  };
+
+  const request = async (path, params, method, extraHeaders, bodyObj) => {
     const full = path.charAt(0) === '/' ? path : '/v4/api/old/' + path;
     const qs = enc(Object.assign({}, params, { fsn: crypto.randomUUID() }));
     const url = full + (qs ? (full.indexOf('?') >= 0 ? '&' : '?') + qs : '');
     let r;
     try {
       r = await fetch(url, {
+        method: method || 'GET',
         credentials: 'include',
-        headers: Object.assign({ Accept: 'application/json, text/plain, */*' }, headers || {}),
+        headers: Object.assign({ Accept: 'application/json, text/plain, */*' }, extraHeaders || {}),
+        body: bodyObj ? JSON.stringify(bodyObj) : undefined,
         signal: AbortSignal.timeout(15000),
       });
     } catch (e) {
@@ -37,7 +45,15 @@ if (!window.__bl) {
     return json;
   };
 
-  const call = (path, params) => request(path, params);
+  const call = (path, params) => request(path, params, 'GET');
+  const post = (path, bodyObj) => {
+    const token = getMetaToken();
+    if (!token) return { code: -1, msg: 'NO_TOKEN（页面 meta[name=token] 不存在）' };
+    return request(path, null, 'POST', {
+      'Content-Type': 'application/json;charset=utf-8',
+      'X-token': token,
+    }, bodyObj);
+  };
 
   window.__bl = async function (cmd, a) {
     a = a || {};
@@ -71,31 +87,35 @@ if (!window.__bl) {
             version: a.version,
           });
         case 'search': {
-          if (!a.token) return { code: -1, msg: 'NO_TOKEN（先按 SKILL.md 的「拿 token」步骤抓一次 X-token）' };
+          const token = a.token || getMetaToken();
+          if (!token) return { code: -1, msg: 'NO_TOKEN（页面 meta[name=token] 不存在）' };
           const params = Object.assign({
             appId: appId,
             pid: pid,
             platformId: pid,
             start: a.start || 0,
             rows: a.rows || 20,
-            startDateStr: a.startDate,
-            endDateStr: a.endDate,
-            date: a.date || 'custom',
             sortOrder: a.sortOrder || 'desc',
             sortField: a.sortField || 'matchCount',
             useSearchTimes: a.useSearchTimes || 99,
             userSearchPage: '/v2/crash-reporting/crashes/' + appId,
             version: a.version,
-            issueId: a.issueId,
+            issueId: a.issueId ? String(a.issueId) : undefined,
             osVersion: a.osVersion,
             searchType: a.searchType,
             exceptionTypeList: a.exceptionTypeList,
           }, a.extra || {});
-          const j = await request('/v2/search', params, {
-            'Content-Type': 'application/json;charset=utf-8',
-            Accept: 'application/json;charset=utf-8',
-            'X-token': a.token,
-          });
+          if (a.activeDays) {
+            params.date = 'last_' + a.activeDays + '_day';
+          } else if (a.startDate && a.endDate) {
+            // 注意：startDateStr/endDateStr 过滤的是问题首次上报时间 firstUploadTime
+            params.startDateStr = a.startDate;
+            params.endDateStr = a.endDate;
+            params.date = a.date || 'custom';
+          } else if (!a.issueId) {
+            params.date = a.date || 'last_30_day';
+          }
+          const j = await request('/v2/search', params, 'GET', { 'X-token': token });
           if (j.ret) {
             return { code: j.status || 200, msg: j.msg, data: j.ret, url: j.url, httpStatus: j.httpStatus };
           }
@@ -106,8 +126,36 @@ if (!window.__bl) {
             appId: appId, pid: pid, issueId: a.issueId,
             exceptionTypeList: a.exceptionTypeList || 'Crash,Native,ExtensionCrash',
           });
-        case 'crash':
-          return await call('get-last-crash', { appId: appId, pid: pid, issueId: a.issueId });
+        case 'crash': {
+          // get-last-crash 必须带 crashHash；先用 get-crash-list 取最近实例再查，查不到回退聚合栈
+          const cl = await call('get-crash-list', { appId: appId, pid: pid, platformId: pid, issueId: a.issueId, rows: 20, start: 0 });
+          const cd = (cl.data && cl.data.crashDatas) || {};
+          const hashes = Object.keys(cd).sort((x, y) =>
+            String((cd[y] || {}).uploadTime || '').localeCompare(String((cd[x] || {}).uploadTime || '')));
+          for (const h of hashes.slice(0, 5)) {
+            const r = await call('get-last-crash', { appId: appId, pid: pid, issueId: a.issueId, crashHash: h });
+            if (r.code === 200 && r.data && r.data.callStack) return r;
+            const d = await call('get-crash-detail', { appId: appId, pid: pid, crashHash: h });
+            if (d.data && d.data.reponseDesc === 'success' && d.data.detailMap && d.data.detailMap.callStack) return d;
+          }
+          const info = await call('get-issue-info', {
+            appId: appId, pid: pid, issueId: a.issueId,
+            exceptionTypeList: 'Crash,Native,ExtensionCrash',
+          });
+          return { code: 200, msg: 'no crash instance detail (pure system stack or expired); fallback to issue aggregate', data: (info.data && info.data.issueList && info.data.issueList[0]) || null };
+        }
+        case 'set-status': {
+          // status: 0 待处理 / 1 已处理 / 2 处理中。可选字段（processors/newUserId）为空必须省略，否则报 501004
+          const ids = String(a.issueId || a.issueIds || '').split(',').map(s => s.trim()).filter(Boolean);
+          const out = [];
+          for (const id of ids) {
+            const body = { appId: appId, issueIds: id, status: Number(a.status), platformId: pid, page: 'crashes' };
+            if (a.note) body.note = a.note;
+            if (a.processors) body.processors = a.processors;
+            out.push({ issueId: id, result: await post('/v2/updateIssueStatus', body) });
+          }
+          return { code: 200, data: out };
+        }
         case 'crashByHash':
           return await call('get-crash-detail', { appId: appId, pid: pid, crashHash: a.crashHash });
         case 'notes':

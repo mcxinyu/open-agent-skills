@@ -91,29 +91,43 @@
 
 ## 写接口：改问题处理状态
 
-真实请求（从页面捕获，已验证可用）：
+真实请求（已实测验证，注意可选字段为空的坑）：
 
 ```
 POST https://bugly.qq.com/v2/updateIssueStatus?fsn=<uuid>
 Cookie: ...（含 bugly-session）
-X-token: <token>            ← 必需，缺则返回 {"code":100006}
+X-token: <token>            ← 必需；可直接 GET /v2/workbench/apps 解析 HTML 里的 <meta name="token" content="..."> 自动获得
 Content-Type: application/json;charset=utf-8
 
 {
   "appId": "1234567890",
   "issueIds": "1000001",            // 字符串，不是数组
   "status": 2,                      // 0 待处理 / 1 已处理 / 2 处理中 / 3 转 TAPD
-  "processors": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",  // 处理人 userId，字符串
-  "note": "",
-  "createTime": "2026-12-24 16:31:10",
-  "platformId": 1,
-  "userId": "<你的 userId>",          // 操作人 userId
-  "newUserId": "123456",            // 操作人数字 ID（页面拿 qlogin_uid 之外的账号 id）
-  "page": "advancedSearch"
+  "platformId": 1,                  // 必填！缺了返回 {"msg":"updateIssueStatus param is not right","ret":null}
+  "page": "crashes"
+  // 可选字段：note、processors、userId、newUserId、createTime
+  // 注意：可选字段为空字符串 "" 时必须整个字段省略！传 "processors":"" 或 "newUserId":"" 会触发后端
+  // 返回 {"status":200,"msg":"系统繁忙，请稍后再试","ret":{"data":null,"code":501004}}。
 }
 ```
 
-返回：`{"status":200,"msg":"ok","ret":{"data":null,"code":200}}`（注意成功码在 `ret.code`，顶层没有 `code`）。
+返回：成功为 `{"status":200,"msg":"ok","ret":{"data":null,"code":200}}`（注意成功码在 `ret.code`，顶层没有 `code`）。
+
+**实测踩坑补充（2026-12-24）**：
+- 非 0 状态（0→2 或 0→1）更新接口在部分时段/部分 issue 上服务端响应极慢（15s+ 读超时），且**超时后仍可能延迟数十秒在后台落库**。遇到超时不要立即并发重试，先调 `get-issue-info` 查当前 `status` 确认。
+- 写接口备注（`note`）服务端会做 `application/x-www-form-urlencoded` 编码存库，`get-note-list` 返回的 `note` 字段是 `%E9%AA%8C...` 形式的 URL 编码，客户端展示前需 `urllib.parse.unquote` 解码。
+
+## 补充实测：`crash`（`get-last-crash`）与 `get-crash-list` / `get-crash-detail`
+
+- `get-last-crash` **必须同时传 `issueId` 和单次实例 `crashHash`**，缺 `crashHash` 返回 404 `{"reponseCode":-1,"reponseDesc":"crashHash is null"}`；把 `issueHash` 当 `crashHash` 传会 500 或查不到。
+- 获取实例 `crashHash` 的正确方式：`GET /v4/api/old/get-crash-list?appId=...&pid=1&platformId=1&issueId=...&rows=20&start=0`，返回的 `crashDatas` 是 `{crashHash: {uploadTime, productVersion, model, osVer, crashId}}` 字典，按 `uploadTime` 倒序排第一个就是最近实例。然后用该 hash 调 `get-last-crash`（带 `issueId`+`crashHash`）或 `get-crash-detail`（只带 `crashHash`）即可拿到完整 `callStack`。
+- `get-crash-list` 传 `startDate`/`endDate` 会搜不到（服务端期望其它格式或只支持枚举 `date`），且 `isSystemStack=1` 的纯系统栈聚合问题可能没有对应实例详情文档，只能拿到 `get-issue-info` 里的聚合栈。
+
+## 补充实测：`/v2/search` 的过滤维度
+
+- `startDateStr` / `endDateStr`（`date=custom`）过滤的是 **`firstUploadTime`（问题首次上报时间）**，不是最近上报时间。查最近 N 天活跃的老问题要用 `date=last_N_day`（如 `last_1_day`、`last_3_day`、`last_7_day`、`last_30_day`）且**不带 `startDateStr`/`endDateStr`**。
+- `issueId` 过滤需传**字符串**（如 `"1891872"`）；`status` 过滤传单个整数（如 `status=0`）实测生效，`statusList` 数组参数无效。
+- X-token 自动获取：`GET https://bugly.qq.com/v2/workbench/apps`（带 Cookie）返回的 HTML `<head>` 里有 `<meta name="token" content="2069...">`，与 `window` 请求头里的 `X-token` 完全一致，同一登录会话内固定。
 
 用不存在的 issueId 调用会返回 `{"msg":"updateIssueStatus is not success.","ret":{"code":500,..."hashIssueId is null"}}`——服务端是拿 issueId 反查 issueHash 再落库。
 

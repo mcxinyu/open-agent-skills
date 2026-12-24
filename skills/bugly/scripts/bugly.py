@@ -81,12 +81,46 @@ def warn_cookie_expiry(cookie):
                          % (left / 3600, exp.strftime("%Y-%m-%d %H:%M")))
 
 
-def load_token(args):
-    tok = args.token or os.environ.get("BUGLY_TOKEN", "")
-    if not tok and os.path.exists(DEFAULT_TOKEN_FILE):
-        with open(DEFAULT_TOKEN_FILE, "r", encoding="utf-8") as f:
-            tok = f.read().strip()
-    return tok.strip()
+def load_token(args, cookie=None, refresh=False):
+    """取 X-token：优先显式传参/环境变量/缓存文件；缺失或需刷新时自动从页面 meta 提取并落盘。
+
+    Bugly 服务端渲染页面 <head> 里的 <meta name="token" content="..."> 就是当前会话的 X-token，
+    不需要手动在 DevTools 里抓，也不需要 JS 钩子去推（同一登录会话内固定不变）。
+    """
+    if not refresh:
+        tok = (getattr(args, "token", None) or os.environ.get("BUGLY_TOKEN", "")).strip()
+        if tok:
+            return tok
+        if os.path.exists(DEFAULT_TOKEN_FILE):
+            with open(DEFAULT_TOKEN_FILE, "r", encoding="utf-8") as f:
+                tok = f.read().strip()
+            if tok:
+                return tok
+    if cookie:
+        tok = fetch_meta_token(cookie)
+        if tok:
+            try:
+                with open(DEFAULT_TOKEN_FILE, "w", encoding="utf-8") as f:
+                    f.write(tok)
+            except OSError:
+                pass
+            return tok
+    return ""
+
+
+def fetch_meta_token(cookie):
+    """从 Bugly 任意已登录 HTML 页面提取 <meta name="token" content="..."> 作为 X-token。"""
+    url = BASE + "/v2/workbench/apps"
+    req = urllib.request.Request(url, headers={"Cookie": cookie, "User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            html = r.read().decode("utf-8", "ignore")
+    except Exception:
+        return ""
+    m = re.search(r'<meta\s+name=["\']token["\']\s+content=["\']([^"\']+)["\']', html)
+    if not m:
+        m = re.search(r'<meta\s+content=["\']([^"\']+)["\']\s+name=["\']token["\']', html)
+    return m.group(1).strip() if m else ""
 
 
 def die(msg, code=1):
@@ -112,7 +146,7 @@ def _finish(status, body, cookie):
         die("返回内容不是合法 JSON：%s" % body[:200])
 
 
-def post_json(path, body, cookie, token=None, referer=None):
+def post_json(path, body, cookie, token=None, referer=None, timeout=15):
     """POST JSON，自动加 ?fsn=<uuid>。写接口一律需要 X-token。"""
     url = BASE + path + "?fsn=" + str(uuid.uuid4())
     headers = {
@@ -121,19 +155,20 @@ def post_json(path, body, cookie, token=None, referer=None):
         "Accept": "application/json, text/plain, */*",
         "Content-Type": "application/json;charset=utf-8",
         "Referer": referer or (BASE + "/v2/workbench/apps"),
+        "Origin": BASE,
     }
     if token:
         headers["X-token"] = token
     req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             raw = r.read().decode("utf-8", "ignore")
             status = r.status
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", "ignore")
         status = e.code
     except Exception as e:
-        die("网络错误: %s" % e)
+        return {"code": -1, "msg": "网络错误或超时（未确认是否落库，请勿立即并发重试）: %s" % e}
     return _finish(status, raw, cookie)
 
 
@@ -238,35 +273,131 @@ def call_old(path, params, cookie):
 
 
 def do_search(args, cookie, token):
-    if not token:
-        die("高级搜索需要 X-token：用 --token 传入、写入 .token.txt 或设置 BUGLY_TOKEN。"
-            "获取方式见 SKILL.md「拿 X-token」。")
+    """高级搜索。注意：startDateStr/endDateStr 过滤的是问题首次创建时间（firstUploadTime），
+    不是最近发生时间；查「最近 N 天内有上报的老问题」用 --active-days（date=last_N_day）。"""
     params = {
         "appId": args.app,
         "pid": args.pid,
         "platformId": args.pid,
         "start": args.start,
         "rows": args.limit,
-        "startDateStr": args.date_from,
-        "endDateStr": args.date_to,
-        "date": "custom",
         "sortField": args.sort,
         "sortOrder": args.order,
         "useSearchTimes": 99,
         "userSearchPage": "/v2/crash-reporting/crashes/" + args.app,
         "version": args.version,
-        "issueId": args.issue,
+        "issueId": str(args.issue) if args.issue else None,
         "osVersion": args.os_version,
         "fsn": str(uuid.uuid4()),
     }
+    active_days = getattr(args, "active_days", None)
+    if active_days:
+        params["date"] = "last_%d_day" % int(active_days)
+    elif args.date_from or args.date_to:
+        # 显式给了日期区间：按首次上报时间过滤（服务端行为）
+        if not (args.date_from and args.date_to):
+            die("--from 和 --to 需要一起传（按问题首次创建时间过滤）。")
+        params["startDateStr"] = args.date_from
+        params["endDateStr"] = args.date_to
+        params["date"] = "custom"
+    elif args.issue:
+        # 指定 issueId 查单个问题时，不带日期限制，避免老问题因 firstUploadTime 不在区间内而查不到
+        pass
+    else:
+        # 未指定日期时默认查最近 30 天内有上报的问题（date=last_30_day 实测能覆盖活跃老问题）
+        params["date"] = "last_30_day"
+
+    if getattr(args, "status", None) not in (None, "", "all"):
+        # 实测 status=0/1/2 单值可用（statusList 无效）
+        params["status"] = int(args.status)
+
     j = request("/v2/search", params, cookie, token=token,
                 referer=BASE + "/v2/crash-reporting/advanced-search/%s?pid=%s" % (args.app, args.pid))
     if j.get("code") == 100006:
-        die("100006：X-token 无效或已过期，重新抓一次（见 SKILL.md「拿 X-token」）。")
+        # token 过期时自动从 meta 重新拉取并重试一次
+        new_token = load_token(args, cookie=cookie, refresh=True)
+        if not new_token or new_token == token:
+            die("100006：X-token 无效且自动刷新失败，请检查 Cookie 是否仍登录。")
+        j = request("/v2/search", params, cookie, token=new_token,
+                    referer=BASE + "/v2/crash-reporting/advanced-search/%s?pid=%s" % (args.app, args.pid))
+        if j.get("code") == 100006:
+            die("100006：X-token 刷新后仍无效，请检查 Cookie 登录态。")
     ret = j.get("ret")
     if not ret:
         die("接口返回异常: %s" % json.dumps(j, ensure_ascii=False)[:200])
     return ret
+
+
+def do_crash(args, cookie):
+    """查问题最近一次崩溃详情。
+
+    get-last-crash 强制要求同时传 issueId 和单次实例 crashHash（只传 issueId 会 404
+    crashHash is null）。正确流程：get-crash-list 取该问题实例 crashHash 列表（按 uploadTime
+    倒序）→ get-last-crash / get-crash-detail 取完整堆栈。
+    注意：被 Bugly 归为纯系统栈（isSystemStack=1）的问题可能只存了系统侧栈、没有个例详情文档，
+    此时回退用 get-issue-info 返回聚合栈与版本分布，并明确说明，而不是报 404。
+    """
+    app, pid, iid = args.app, args.pid, args.issue
+    crash_hash = getattr(args, "crash_hash", None)
+    candidates = []
+    if crash_hash:
+        candidates.append(crash_hash)
+    else:
+        cl = request("/v4/api/old/get-crash-list", {
+            "appId": app, "pid": pid, "platformId": pid, "issueId": iid,
+            "rows": 20, "start": 0,
+        }, cookie)
+        data = cl.get("data") or {}
+        cd = data.get("crashDatas") or {}
+        items = sorted([(v.get("uploadTime") or "", k) for k, v in cd.items()], reverse=True)
+        candidates = [k for _, k in items]
+
+    for ch in candidates[:5]:
+        j = request("/v4/api/old/get-last-crash", {
+            "appId": app, "pid": pid, "issueId": iid, "crashHash": ch,
+        }, cookie)
+        d = j.get("data") or {}
+        if j.get("code") == 200 and d.get("callStack"):
+            d = dict(d)
+            stack = d.get("callStack") or ""
+            d["callStackLines"] = len(stack.split("\n")) if stack else 0
+            d["queriedCrashHash"] = ch
+            return d
+        # 备选：按 crashHash 查个例明细
+        j2 = request("/v4/api/old/get-crash-detail", {
+            "appId": app, "pid": pid, "crashHash": ch,
+        }, cookie)
+        d2 = j2.get("data") or {}
+        if d2.get("reponseDesc") == "success" and (d2.get("detailMap") or {}).get("callStack"):
+            dm = dict(d2.get("detailMap") or {})
+            cm = d2.get("crashMap") or {}
+            dm["productVersion"] = cm.get("productVersion") or dm.get("productVersion")
+            dm["crashTime"] = cm.get("crashTime") or cm.get("uploadTime")
+            dm["crashHash"] = ch
+            stack = dm.get("callStack") or ""
+            dm["callStackLines"] = len(stack.split("\n")) if stack else 0
+            return dm
+
+    # 回退：无个例详情（常见于 isSystemStack=1 的纯系统栈聚合）
+    info = request("/v4/api/old/get-issue-info", {
+        "appId": app, "pid": pid, "issueId": iid,
+        "exceptionTypeList": "Crash,Native,ExtensionCrash",
+    }, cookie)
+    issue_list = ((info.get("data") or {}).get("issueList") or [])
+    item = issue_list[0] if issue_list else {}
+    return {
+        "note": ("该问题没有可拉取的单次崩溃详情（可能是纯系统栈 isSystemStack=1 的聚合，或个例已过期）；"
+                 "以下为问题聚合信息与服务端记录的关键栈"),
+        "issueId": item.get("issueId", iid),
+        "exceptionName": item.get("exceptionName"),
+        "exceptionMessage": item.get("exceptionMessage"),
+        "keyStack": item.get("keyStack"),
+        "count": item.get("count"),
+        "devices": item.get("imeiCount"),
+        "lastestUploadTime": item.get("lastestUploadTime"),
+        "status": STATUS_MAP.get(item.get("status"), item.get("status")),
+        "issueVersions": item.get("issueVersions"),
+    }
 
 
 def hours_window(hours):
@@ -360,22 +491,27 @@ def main():
     s.add_argument("--exc-types", default="Crash,ExtensionCrash")
     s.add_argument("--status", default="all", help="0 待处理 / 1 已处理 / 2 处理中 / all")
 
-    s = sub.add_parser("search", help="高级搜索（任意时间段，需 token）")
+    s = sub.add_parser("search", help="高级搜索（任意时间段，自动获取 X-token）")
     app_common(s)
-    s.add_argument("--from", dest="date_from", required=True, help="yyyy-MM-dd")
-    s.add_argument("--to", dest="date_to", required=True, help="yyyy-MM-dd")
+    s.add_argument("--from", dest="date_from", help="起始日期 yyyy-MM-dd（注意：按问题首次上报时间过滤）")
+    s.add_argument("--to", dest="date_to", help="结束日期 yyyy-MM-dd（需与 --from 一起传）")
+    s.add_argument("--active-days", type=int, default=None,
+                   help="按最近上报活跃度查最近 N 天（date=last_N_day），适合查最近仍发生的老问题；与 --from/--to 互斥")
     s.add_argument("--limit", type=int, default=20)
     s.add_argument("--start", type=int, default=0)
     s.add_argument("--sort", default="matchCount")
     s.add_argument("--order", default="desc")
     s.add_argument("--version")
-    s.add_argument("--issue")
+    s.add_argument("--issue", help="按 issueId 过滤（不填日期时不受时间区间限制）")
     s.add_argument("--os-version")
+    s.add_argument("--status", default=None, help="按处理状态过滤：0 待处理 / 1 已处理 / 2 处理中")
 
     for name in ("issue", "crash", "notes"):
         s = sub.add_parser(name, help={"issue": "问题详情", "crash": "最近一次崩溃（含堆栈）", "notes": "处理备注"}[name])
         app_common(s)
         s.add_argument("--issue", required=True)
+        if name == "crash":
+            s.add_argument("--crash-hash", default="", help="直接指定单次崩溃实例的 crashHash（可选）")
 
     s = sub.add_parser("set-status", help="修改问题处理状态（写操作，需 X-token）")
     app_common(s)
@@ -398,7 +534,9 @@ def main():
     fmt = getattr(args, "format", "table") or "table"
     cookie = load_cookie(args)
     warn_cookie_expiry(cookie)
-    token = load_token(args)
+    # 只在需要写接口或高级搜索时加载/自动抓取 token，普通读接口零额外请求
+    need_token = args.cmd in ("search", "set-status")
+    token = load_token(args, cookie=cookie if need_token else None) if need_token else ""
     default = load_default_product() or {}
 
     if args.cmd == "apps":
@@ -475,57 +613,84 @@ def main():
                 "issueId": x.get("issueId"),
                 "exception": doc.get("expName") or base.get("expName"),
                 "message": (doc.get("expMessage") or base.get("expMessage") or "")[:60].replace("\n", " "),
-                "count": x.get("issueCount"),
+                "count": base.get("count") or x.get("esCount") or x.get("issueCount"),
                 "devices": base.get("deviceCount") or x.get("esDeviceCount") or "",
+                "status": STATUS_MAP.get(base.get("status"), base.get("status", "")),
                 "version": doc.get("productVersion") or base.get("productVersion"),
                 "model": doc.get("model"),
                 "os": doc.get("osVer"),
-                "last": doc.get("uploadTime") or base.get("uploadTime"),
+                "last": doc.get("uploadTime") or base.get("lastUploadTime") or base.get("uploadTime"),
                 "stack": stack.split("\n")[0][:80],
             })
         print("# numFound=%s crashNums=%s anrNums=%s errorNums=%s" %
               (ret.get("numFound"), ret.get("crashNums"), ret.get("anrNums"), ret.get("errorNums")),
               file=sys.stderr)
-        emit(rows, ["issueId", "exception", "message", "count", "devices", "version",
+        emit(rows, ["issueId", "exception", "status", "message", "count", "devices", "version",
                     "model", "os", "last", "stack"], fmt)
 
     elif args.cmd == "set-status":
         args.app, args.pid, _ = resolve_target(args, cookie)
         if not token:
-            die("修改状态需要 X-token：用 --token 传入、写入 .token.txt 或设置 BUGLY_TOKEN（见 SKILL.md）。")
+            die("修改状态需要 X-token：自动从页面 meta 提取失败，请检查 Cookie 是否有效。")
         ids = [i.strip() for i in str(args.issue).split(",") if i.strip()]
-        m = re.search(r"qlogin_uid=([0-9a-fA-F]+)", cookie)
-        uid = args.user_id or (m.group(1).upper() if m else "")
         if not args.yes:
             sys.stderr.write("预演（未提交）：把 issue %s 的状态改为 %s（%s）\n"
                              % (",".join(ids), args.status, STATUS_MAP.get(int(args.status), "?")))
             sys.stderr.write("加 --yes 才真正提交。此操作会在问题处理记录里留痕，可在页面改回。\n")
             return
+        # 注意：服务端对 processors / newUserId 传空字符串会返回 501004「系统繁忙」，
+        # 所以这些可选字段为空时一律从 body 里省略。
+        failed = []
         for iid in ids:
             body = {
                 "appId": args.app, "issueIds": iid, "status": int(args.status),
-                "processors": args.processors, "note": args.note,
-                "createTime": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "platformId": args.pid, "userId": uid, "newUserId": "", "page": "advancedSearch",
+                "platformId": args.pid, "page": "crashes",
             }
+            if args.note:
+                body["note"] = args.note
+            if args.processors:
+                body["processors"] = args.processors
+            if args.user_id:
+                body["userId"] = args.user_id
+                body["newUserId"] = args.user_id
             j = post_json("/v2/updateIssueStatus", body, cookie, token=token,
-                          referer="%s/v2/crash-reporting/crashes/%s?pid=%s" % (BASE, args.app, args.pid))
+                          referer="%s/v2/crash-reporting/crashes/%s?pid=%s" % (BASE, args.app, args.pid),
+                          timeout=12)
+            # 遇到 100006 自动刷新 token 重试一次
+            if (j.get("code") == 100006 or (j.get("ret") or {}).get("code") == 100006):
+                new_token = load_token(args, cookie=cookie, refresh=True)
+                if new_token and new_token != token:
+                    token = new_token
+                    j = post_json("/v2/updateIssueStatus", body, cookie, token=token,
+                                  referer="%s/v2/crash-reporting/crashes/%s?pid=%s" % (BASE, args.app, args.pid),
+                                  timeout=12)
             ret = j.get("ret") if isinstance(j.get("ret"), dict) else {}
             ok = j.get("code") == 200 or ret.get("code") == 200
+            if not ok:
+                failed.append(iid)
             print("%s → %s%s" % (iid, "已提交" if ok else "失败 ",
                                  "" if ok else json.dumps(j, ensure_ascii=False)[:220]))
+            time.sleep(0.5)  # 串行间隔，避免触发服务端风控
+        if failed:
+            die("部分 issue 修改状态失败（%s），如服务端超时请先查 issue 状态确认是否已落库再决定重试。" % ",".join(failed))
 
-    elif args.cmd in ("issue", "crash", "notes"):
+    elif args.cmd == "crash":
         args.app, args.pid, _ = resolve_target(args, cookie)
-        path = {"issue": "get-issue-info", "crash": "get-last-crash", "notes": "get-note-list"}[args.cmd]
+        data = do_crash(args, cookie)
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+
+    elif args.cmd in ("issue", "notes"):
+        args.app, args.pid, _ = resolve_target(args, cookie)
+        path = {"issue": "get-issue-info", "notes": "get-note-list"}[args.cmd]
         params = {"appId": args.app, "pid": args.pid, "issueId": args.issue}
         if args.cmd == "issue":
             params["exceptionTypeList"] = "Crash,Native,ExtensionCrash"
         data = call_old(path, params, cookie)
-        if args.cmd == "crash":
-            stack = (data or {}).get("callStack") or ""
-            data = dict(data or {})
-            data["callStackLines"] = len(stack.split("\n")) if stack else 0
+        if args.cmd == "notes":
+            # 服务端把 note 做了 URL 编码存库，返回时原样给回，这里解码方便阅读
+            for it in (data or {}).get("issueNoteList", []):
+                if isinstance(it.get("note"), str):
+                    it["note"] = urllib.parse.unquote(it["note"])
         print(json.dumps(data, ensure_ascii=False, indent=2))
 
     elif args.cmd == "raw":
