@@ -30,6 +30,8 @@ description: >-
 
 发现逻辑会把上述来源里的所有 URL 和密码两两组合，先用 `/api/info` 探活（短超时），自动跳过重启期间指向旧进程或凭据不匹配的组合，并缓存成功的连接，避免每次请求都重试。因此当前会话所用的 `service.json` 即使只有密码或只有 URL，也能和其他来源互补。
 
+> **`0.0.0.0:4096` 不可达处理（Windows 常见）**：`service.json` 里的 `url` 常写成 `http://0.0.0.0:4096`（监听地址而非可连接地址），直接访问会报 `<urlopen error [WinError 10049] 在其上下文中，该请求的地址无效>`。脚本已自动把 `0.0.0.0` 替换为 `127.0.0.1` 加入候选；若仍遇到该错误，手动设置环境变量后调用脚本即可，例如 `OPENCODE_SERVICE_URL=http://127.0.0.1:4096`（PowerShell：`$env:OPENCODE_SERVICE_URL="http://127.0.0.1:4096"`），端口保持服务实际监听端口。
+
 调用时使用当前 skill 目录作为工作目录：
 
 ```bash
@@ -179,6 +181,7 @@ POST /api/session/{sessionID}/prompt
 
 ## 常见错误
 
+- `No reachable OpenCode service ... 0.0.0.0:4096 ... WinError 10049`：配置里的 `0.0.0.0` 是监听地址不能直接连；用 `OPENCODE_SERVICE_URL=http://127.0.0.1:4096`（端口按实际监听端口）覆盖后重试。
 - `401`：认证失败；确认 Basic 用户名为 `opencode`，密码来自 service.json；Bearer token 不适用。
 - `404`：目标 session 不存在，或不在当前 service 进程可见范围；用 `sessions` 命令或 `GET /api/session` 确认。
 - `409`：幂等 id 冲突；换 id 或先查询。

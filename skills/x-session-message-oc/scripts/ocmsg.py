@@ -84,6 +84,16 @@ def discover_services() -> list[tuple[str, str]]:
             if value not in passwords:
                 passwords.append(value)
 
+    # On Windows 0.0.0.0 in service.json is a bind address and fails with WinError 10049;
+    # add a 127.0.0.1 counterpart on the same port as a fallback candidate.
+    for u in list(urls):
+        parsed = urllib.parse.urlparse(u)
+        if parsed.hostname == "0.0.0.0":
+            netloc = f"127.0.0.1:{parsed.port}" if parsed.port else "127.0.0.1"
+            loopback = urllib.parse.urlunparse(parsed._replace(netloc=netloc)).rstrip("/")
+            if loopback not in urls:
+                urls.append(loopback)
+
     if not urls or not passwords:
         raise RuntimeError(
             "Cannot discover OpenCode service. Set OPENCODE_SERVICE_URL and "
